@@ -16,9 +16,9 @@
 # 重要说明：
 #   - 本代码假定负的 Hedges' g 表示干预组对应血糖结局值低于
 #     对照组。
-#   - 将各效应量的抽样标准误视为已知量：
-#       yi | se(sei, sigma = FALSE)
-#     因此，模型不再额外估计残差标准差 sigma。
+#   - 对交叉/配对试验采用受试者内相关 r = 0.50 的配对效应量计算。
+#   - 抽样方差-协方差矩阵 V（研究内 rho = 0.50）通过 fcor(V) 纳入似然；
+#     固定 sigma = 1，使实际抽样协方差恰为 V，不额外估计残差标准差。
 #   - 第三层 = 研究层面（studyid）
 #   - 第二层 = 效应量层面（effectid）
 #   - 所有图片均仅以高分辨率 PNG 格式输出。
@@ -207,20 +207,100 @@ if (length(missing_columns) > 0) {
 #   Hedges' g < 0  -> 干预组对应血糖结局值低于对照组
 #   Hedges' g > 0  -> 干预组对应血糖结局值高于对照组
 #
-# metafor::escalc(measure = "SMD", correct = TRUE) 计算经小样本偏倚校正的
-# 标准化均数差，即 Hedges' g，并同时计算抽样方差 vi。
+# 根据试验设计分别计算独立样本或配对样本的小样本校正效应量。
+# 两者均以边际 SD 标准化，效应方向仍为 Intervention - Control。
 
-df_es <- escalc(
-  measure = "SMD",
-  m1i = int_mean,
-  sd1i = int_sd,
-  n1i = int_samplesize,
-  m2i = con_mean,
-  sd2i = con_sd,
-  n2i = con_samplesize,
-  correct = TRUE,
-  data = raw_data
-)
+# 配对/交叉试验的受试者内相关系数（主分析）。
+R_WITHIN <- 0.50
+
+# 若 Excel 没有明确的文字型试验设计列，请在这里填写经核对的全部
+# 交叉/配对试验 studyid（如 c("1", "3")）；其他研究须确认均为平行试验。
+# NULL 表示从设计列自动识别；不根据两组样本量相等来推断设计。
+CROSSOVER_STUDYIDS <- NULL
+
+calculate_hedges_g <- function(dat, r = R_WITHIN,
+                               crossover_ids = CROSSOVER_STUDYIDS) {
+  if (!is.numeric(r) || length(r) != 1L || !is.finite(r) || abs(r) >= 1) {
+    stop("Within-participant correlation r must be between -1 and 1.")
+  }
+  if (!is.null(crossover_ids)) {
+    if (!"studyid" %in% names(dat) || anyNA(dat$studyid)) {
+      stop("A non-missing studyid column is required for manual design coding.")
+    }
+    if (any(!as.character(crossover_ids) %in% as.character(dat$studyid))) {
+      stop("Some CROSSOVER_STUDYIDS are not present in the current worksheet.")
+    }
+    paired <- as.character(dat$studyid) %in% as.character(crossover_ids)
+  } else {
+    # 兼容不同表头的空格、下划线和大小写；只识别含义明确的文字编码。
+    normalized_names <- gsub("[^a-z0-9]", "", tolower(names(dat)))
+    design_candidates <- c("exactstudydesign", "trialdesign", "studydesign",
+                           "design", "randomizeddesign", "randomisationdesign",
+                           "randomizationdesign", "trialdesigncoded",
+                           "studydesigncoded", "designcoded")
+    design_cols <- match(design_candidates, normalized_names, nomatch = 0L)
+    design_cols <- unique(design_cols[design_cols > 0L])
+    if (!length(design_cols)) {
+      stop("No trial-design column found. Add Trial_design with Crossover/Parallel values, or specify all CROSSOVER_STUDYIDS after checking the original trials.")
+    }
+    resolved <- FALSE
+    for (j in design_cols) {
+      design <- tolower(trimws(as.character(dat[[j]])))
+      is_paired <- !is.na(design) & grepl("cross[[:space:]_-]*over|paired|within[[:space:]_-]*(subject|participant)|repeated[[:space:]_-]*measure", design)
+      is_parallel <- !is.na(design) & grepl("parallel|independent|between[[:space:]_-]*(subject|participant)", design)
+      if (all(xor(is_paired, is_parallel))) {
+        paired <- is_paired
+        resolved <- TRUE
+        break
+      }
+    }
+    if (!resolved) {
+      stop("Trial design is missing, ambiguous, or numerically coded. Use explicit Crossover/Parallel values or verified CROSSOVER_STUDYIDS; acute/chronic labels alone do not establish design.")
+    }
+  }
+
+  # 平行试验：原有独立样本 Hedges' g 计算方法保持不变。
+  dat$yi <- NA_real_
+  dat$vi <- NA_real_
+  if (any(!paired)) {
+    idx <- which(!paired)
+    es_parallel <- metafor::escalc(
+      measure = "SMD",
+      m1i = dat$int_mean[idx], sd1i = dat$int_sd[idx], n1i = dat$int_samplesize[idx],
+      m2i = dat$con_mean[idx], sd2i = dat$con_sd[idx], n2i = dat$con_samplesize[idx],
+      correct = TRUE
+    )
+    dat$yi[idx] <- es_parallel$yi
+    dat$vi[idx] <- es_parallel$vi
+  }
+
+  # 交叉/配对试验：以两条件的边际合并 SD 标准化，进行小样本校正；
+  # SMCRP 的抽样方差显式考虑受试者内相关 r，避免按独立样本处理。
+  if (any(paired)) {
+    idx <- which(paired)
+    n_int <- dat$int_samplesize[idx]
+    n_con <- dat$con_samplesize[idx]
+    if (anyNA(n_int) || anyNA(n_con) || any(!is.finite(n_int)) ||
+        any(!is.finite(n_con)) || any(n_int != n_con) ||
+        any(n_int < 2) || any(n_int != floor(n_int))) {
+      stop("Paired contrasts require the same verified number of complete pairs in both conditions (n >= 2). Check paired sample sizes before proceeding.")
+    }
+    es_paired <- metafor::escalc(
+      measure = "SMCRP",
+      m1i = dat$int_mean[idx], sd1i = dat$int_sd[idx],
+      m2i = dat$con_mean[idx], sd2i = dat$con_sd[idx],
+      ni = n_int, ri = rep(r, length(idx)),
+      correct = TRUE
+    )
+    dat$yi[idx] <- es_paired$yi
+    dat$vi[idx] <- es_paired$vi
+  }
+  cat("Parallel effect sizes:", sum(!paired),
+      "; paired effect sizes:", sum(paired), "; r =", r, "\n")
+  dat
+}
+
+df_es <- calculate_hedges_g(raw_data)
 
 
 # -----------------------------------------------------------------------------
@@ -264,6 +344,29 @@ if (any(!valid_row)) {
 # 删除数据剔除后未被使用的因子水平。
 my_data <- droplevels(my_data)
 
+# 研究内效应量之间假设抽样误差相关系数 rho = 0.50；不同研究之间为 0。
+RHO_WITHIN <- 0.50
+
+build_sampling_V <- function(dat, rho = RHO_WITHIN) {
+  if (!is.numeric(rho) || length(rho) != 1L || !is.finite(rho) ||
+      rho < 0 || rho >= 1) {
+    stop("Within-study sampling correlation rho must be in [0, 1).")
+  }
+  if (anyNA(dat$studyid) || any(!is.finite(dat$vi)) || any(dat$vi <= 0)) {
+    stop("V requires non-missing studyid and positive finite sampling variances.")
+  }
+  same_study <- outer(as.character(dat$studyid), as.character(dat$studyid), "==")
+  V <- rho * outer(sqrt(dat$vi), sqrt(dat$vi)) * same_study
+  diag(V) <- dat$vi
+  # 检查正定性；不修改原始抽样方差，不自动修补不合法的矩阵。
+  chol(V)
+  V
+}
+
+V <- build_sampling_V(my_data)
+cat("Sampling covariance matrix V:", nrow(V), "x", ncol(V),
+    "; rho =", RHO_WITHIN, "\n")
+
 cat("\n============================================================\n")
 cat("Analysis dataset\n")
 cat("============================================================\n")
@@ -292,7 +395,8 @@ priors <- c(
   prior(
     student_t(3, 0, 5),
     class = "sd"
-  )
+  ),
+  prior(constant(1), class = "sigma")
 )
 
 
@@ -302,28 +406,27 @@ priors <- c(
 
 # 模型结构：
 #
-# yi | se(sei, sigma = FALSE) ~
-#   1 +
-#   (1 | studyid) +
-#   (1 | effectid)
+# yi ~ 1 + (1 | studyid) + (1 | effectid) + fcor(V)
+# yi | mu, V ~ MVN(mu, V)
 #
 # 参数解释：
 #   Intercept          = 总体合并 SMD（Hedges' g）
 #   studyid 随机效应 SD  = 第三层（研究间）异质性
 #   effectid 随机效应 SD = 第二层（效应量层面）异质性
 #
-# sigma = FALSE 的含义：
-#   模型直接使用已知的抽样标准误，因此无需再单独估计
-#   额外的残差标准差。
+# fcor(V) 使用 sigma^2 * V 作为抽样协方差；固定 sigma = 1，
+# 因此 V 直接进入多元正态似然，不额外估计残差方差。
 
 full.model <- safe_brm(
   formula =
-    yi | se(sei, sigma = FALSE) ~
+    yi ~
       1 +
       (1 | studyid) +
-      (1 | effectid),
+      (1 | effectid) +
+      fcor(V),
 
   data = my_data,
+  data2 = list(V = V),
 
   family = gaussian(),
 
@@ -332,7 +435,7 @@ full.model <- safe_brm(
   # MCMC 抽样参数设置
   chains = 4,
   iter = 6000,
-  warmup = 2000,
+  warmup = 3000,
   cores = 4,
 
   seed = SEED,
@@ -473,10 +576,8 @@ print(heterogeneity_result)
 # 8.1 计算典型抽样方差
 # -----------------------------------------------------------------------------
 
-# 根据各效应量的抽样方差构建权重矩阵。
-W <- diag(
-  1 / my_data$vi
-)
+# 根据完整的抽样方差-协方差矩阵构建广义逆方差权重。
+W <- chol2inv(chol(V))
 
 # 构建仅包含截距项的设计矩阵。
 X <- matrix(
@@ -2198,13 +2299,15 @@ my_data <- my_data %>%
 
 egger.model <- safe_brm(
   formula =
-    yi | se(sei, sigma = FALSE) ~
+    yi ~
       1 +
       sei_c +
       (1 | studyid) +
-      (1 | effectid),
+      (1 | effectid) +
+      fcor(V),
 
   data = my_data,
+  data2 = list(V = V),
 
   family = gaussian(),
 
@@ -2220,12 +2323,13 @@ egger.model <- safe_brm(
     prior(
       student_t(3, 0, 5),
       class = "sd"
-    )
+    ),
+    prior(constant(1), class = "sigma")
   ),
 
   chains = 4,
   iter = 6000,
-  warmup = 2000,
+  warmup = 3000,
   cores = 4,
 
   seed = SEED,
@@ -2314,9 +2418,25 @@ print(
 #
 # 本代码预先将 k > 0.7 设为进入敏感性分析的判定阈值。
 
-loo_result <- loo(
-  full.model
-)
+# V 非对角时联合似然不可分解为独立观测的似然乘积。
+# 使用多元正态条件密度 log p(y_i | y_-i, theta) 进行逐效应量 PSIS-LOO，
+# 保持原有逐行 Pareto-k 诊断与后续敏感性分析的对应关系。
+mu_draws <- brms::posterior_linpred(full.model, transform = FALSE)
+Q_sampling <- chol2inv(chol(V))
+residual_draws <- -sweep(mu_draws, 2, my_data$yi, FUN = "-")
+precision_residual <- residual_draws %*% Q_sampling
+log_lik_cond <- -0.5 * log(2 * pi) +
+  matrix(log(diag(Q_sampling)) / 2, nrow = nrow(mu_draws),
+         ncol = ncol(mu_draws), byrow = TRUE) -
+  0.5 * sweep(precision_residual^2, 2, diag(Q_sampling), FUN = "/")
+
+# 按列平移对数似然后计算相对有效样本量，避免 exp() 下溢。
+chain_id <- posterior::as_draws_df(full.model)$.chain
+stopifnot(length(chain_id) == nrow(log_lik_cond),
+          ncol(log_lik_cond) == nrow(my_data))
+lik_scaled <- exp(sweep(log_lik_cond, 2, apply(log_lik_cond, 2, max), FUN = "-"))
+r_eff_cond <- loo::relative_eff(lik_scaled, chain_id = chain_id)
+loo_result <- loo::loo(log_lik_cond, r_eff = r_eff_cond)
 
 cat("\n============================================================\n")
 cat("LOO diagnostics\n")
@@ -2427,6 +2547,8 @@ if (length(potential_influential) > 0) {
     sensitivity_data
   )
 
+  sensitivity_V <- V[-potential_influential, -potential_influential, drop = FALSE]
+
 
   # ---------------------------------------------------------------------------
   # 15.1 重新拟合相同的贝叶斯三层模型
@@ -2434,12 +2556,14 @@ if (length(potential_influential) > 0) {
 
   sensitivity.model <- safe_brm(
     formula =
-      yi | se(sei, sigma = FALSE) ~
+      yi ~
         1 +
         (1 | studyid) +
-        (1 | effectid),
+        (1 | effectid) +
+        fcor(V),
 
     data = sensitivity_data,
+    data2 = list(V = sensitivity_V),
 
     family = gaussian(),
 
@@ -2447,7 +2571,7 @@ if (length(potential_influential) > 0) {
 
     chains = 4,
     iter = 6000,
-    warmup = 2000,
+    warmup = 3000,
     cores = 4,
 
     seed = SEED,
@@ -2576,22 +2700,27 @@ priors_ref <- c(
   )
 )
 
+# 保持该亚组模型原有固定效应及随机效应结构；仅使 V 与有效数据行对应。
+Exercise_type_Period_coded_data <- droplevels(my_data[!is.na(my_data$Exercise_type_Period_coded), , drop = FALSE])
+Exercise_type_Period_coded_V <- build_sampling_V(Exercise_type_Period_coded_data)
+
 Exercise_type_Period_coded_bayes <- safe_brm(
   
-  yi | se(sei) ~
+  yi ~
     factor(Exercise_type_Period_coded) +
-    (1 | studyid),
+    (1 | studyid) + fcor(V),
   
-  data = my_data,
+  data = Exercise_type_Period_coded_data,
+  data2 = list(V = Exercise_type_Period_coded_V),
   
   family = gaussian(),
   
-  prior = priors_ref,
+  prior = c(priors_ref, prior(constant(1), class = "sigma")),
   
   chains = 4,
   cores = 4,
-  iter = 4000,
-  warmup = 1000,
+  iter = 6000,
+  warmup = 3000,
   
   seed = 1234,
   
@@ -2625,20 +2754,21 @@ priors_group <- c(
 
 Exercise_type_Period_coded2_bayes <- safe_brm(
   
-  yi | se(sei) ~
+  yi ~
     0 + factor(Exercise_type_Period_coded) +
-    (1 | studyid),
+    (1 | studyid) + fcor(V),
   
-  data = my_data,
+  data = Exercise_type_Period_coded_data,
+  data2 = list(V = Exercise_type_Period_coded_V),
   
   family = gaussian(),
   
-  prior = priors_group,
+  prior = c(priors_group, prior(constant(1), class = "sigma")),
   
   chains = 4,
   cores = 4,
-  iter = 4000,
-  warmup = 1000,
+  iter = 6000,
+  warmup = 3000,
   
   seed = 1234,
   
@@ -2675,22 +2805,27 @@ priors_ref <- c(
   )
 )
 
+# 保持该亚组模型原有固定效应及随机效应结构；仅使 V 与有效数据行对应。
+Period_coded_data <- droplevels(my_data[!is.na(my_data$Period_coded), , drop = FALSE])
+Period_coded_V <- build_sampling_V(Period_coded_data)
+
 Period_coded_bayes <- safe_brm(
   
-  yi | se(sei) ~
+  yi ~
     factor(Period_coded) +
-    (1 | studyid),
+    (1 | studyid) + fcor(V),
   
-  data = my_data,
+  data = Period_coded_data,
+  data2 = list(V = Period_coded_V),
   
   family = gaussian(),
   
-  prior = priors_ref,
+  prior = c(priors_ref, prior(constant(1), class = "sigma")),
   
   chains = 4,
   cores = 4,
-  iter = 4000,
-  warmup = 1000,
+  iter = 6000,
+  warmup = 3000,
   
   seed = 1234,
   
@@ -2724,20 +2859,21 @@ priors_group <- c(
 
 Period_coded2_bayes <- safe_brm(
   
-  yi | se(sei) ~
+  yi ~
     0 + factor(Period_coded) +
-    (1 | studyid),
+    (1 | studyid) + fcor(V),
   
-  data = my_data,
+  data = Period_coded_data,
+  data2 = list(V = Period_coded_V),
   
   family = gaussian(),
   
-  prior = priors_group,
+  prior = c(priors_group, prior(constant(1), class = "sigma")),
   
   chains = 4,
   cores = 4,
-  iter = 4000,
-  warmup = 1000,
+  iter = 6000,
+  warmup = 3000,
   
   seed = 1234,
   
